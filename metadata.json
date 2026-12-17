@@ -1,0 +1,8 @@
+{
+  "name": "Balanza — Plataforma Contable",
+  "description": "Plataforma contable integral con inicio de sesión seguro, libro diario, facturación, catálogo de cuentas, directorio de clientes y proveedores, y estados financieros.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
