@@ -265,7 +265,7 @@ export function useAccountingWorkspace() {
 
         if (!authorized) {
           lockSession(
-            'Este correo no está autorizado para acceder a Balanza ULEP. Solicita autorización al administrador.'
+            'Este correo no está autorizado para acceder a FUNDACION ULEP. Solicita autorización al administrador.'
           );
           setAuthReady(true);
           return;
@@ -766,7 +766,7 @@ export function useAccountingWorkspace() {
 
         if (!authorized) {
           lockSession(
-            'Este correo no está autorizado para acceder a Balanza ULEP. Solicita autorización al administrador.'
+            'Este correo no está autorizado para acceder a FUNDACION ULEP. Solicita autorización al administrador.'
           );
           return;
         }

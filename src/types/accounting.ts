@@ -201,7 +201,7 @@ export const BLUEPRINT_RULES = {
 } as const;
 
 export const DEFAULT_ENTITY = {
-  brandName: 'Balanza ULEP',
+  brandName: 'FUNDACION ULEP',
   companyName: 'Fundación ULEP',
   taxId: '902050377',
   currency: 'COP' as CurrencyCode,
