@@ -1,9 +1,10 @@
 import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
   browserPopupRedirectResolver,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
   initializeAuth,
-  inMemoryPersistence,
   type Auth,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
@@ -80,35 +81,6 @@ const firebaseConfig: FirebaseAppletConfig = {
     '',
 };
 
-function purgeLegacyAuthStorage(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if ('indexedDB' in window && typeof window.indexedDB?.deleteDatabase === 'function') {
-      window.indexedDB.deleteDatabase('firebaseLocalStorageDb');
-    }
-  } catch {
-    // Ignore storage cleanup restrictions
-  }
-  try {
-    for (const storage of [window.localStorage, window.sessionStorage]) {
-      const keysToRemove: string[] = [];
-      for (let i = 0; i < storage.length; i += 1) {
-        const key = storage.key(i);
-        if (key && key.startsWith('firebase:')) {
-          keysToRemove.push(key);
-        }
-      }
-      for (const key of keysToRemove) {
-        storage.removeItem(key);
-      }
-    }
-  } catch {
-    // Ignore storage cleanup restrictions
-  }
-}
-
-purgeLegacyAuthStorage();
-
 const hasRequiredFirebaseFields = Boolean(
   firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId
 );
@@ -123,7 +95,7 @@ if (hasRequiredFirebaseFields) {
     appInstance = initializeApp(firebaseConfig);
     dbInstance = getFirestore(appInstance, firebaseConfig.firestoreDatabaseId);
     authInstance = initializeAuth(appInstance, {
-      persistence: inMemoryPersistence,
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence],
       popupRedirectResolver: browserPopupRedirectResolver,
     });
   } catch (error) {

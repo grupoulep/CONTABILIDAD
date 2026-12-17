@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  inMemoryPersistence,
+  browserLocalPersistence,
   onAuthStateChanged,
   setPersistence,
   signInWithPopup,
@@ -14,12 +14,14 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   auth,
@@ -139,6 +141,12 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(num * 100) / 100));
 }
 
+function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
+  return list.some((existing) => existing.id === item.id)
+    ? list.map((existing) => (existing.id === item.id ? item : existing))
+    : [...list, item];
+}
+
 const WORKSPACE_ROOT = `workspaces/${SHARED_WORKSPACE_ID}`;
 
 export function useAccountingWorkspace() {
@@ -151,9 +159,7 @@ export function useAccountingWorkspace() {
     isFirebaseConfigured ? null : firebaseInitError
   );
 
-  const explicitLoginRef = useRef(false);
-  const accessVerifiedRef = useRef(false);
-  const authLoadingRef = useRef(false);
+  const authCheckSeqRef = useRef(0);
 
   const [profile, setProfile] = useState<WorkspaceProfile | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -190,8 +196,7 @@ export function useAccountingWorkspace() {
 
   const lockSession = useCallback(
     (reason?: string) => {
-      explicitLoginRef.current = false;
-      accessVerifiedRef.current = false;
+      authCheckSeqRef.current += 1;
       setSessionUnlocked(false);
       setIsAdmin(false);
       setUser(null);
@@ -206,21 +211,17 @@ export function useAccountingWorkspace() {
     [clearWorkspaceState]
   );
 
-  // Never allow a restored, unverified, or unauthorized session to open the platform
+  // Restore persisted session across reloads while strictly enforcing verified email & RBAC allowlist
   useEffect(() => {
     if (!isFirebaseConfigured) {
       setAuthReady(true);
       return;
     }
 
-    if (auth.currentUser && !explicitLoginRef.current) {
-      void signOut(auth);
-    }
-
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      const checkId = ++authCheckSeqRef.current;
+
       if (!firebaseUser) {
-        explicitLoginRef.current = false;
-        accessVerifiedRef.current = false;
         setSessionUnlocked(false);
         setIsAdmin(false);
         setUser(null);
@@ -229,110 +230,57 @@ export function useAccountingWorkspace() {
         return;
       }
 
-      if (!explicitLoginRef.current) {
-        void signOut(auth);
-        accessVerifiedRef.current = false;
-        setSessionUnlocked(false);
-        setIsAdmin(false);
-        setUser(null);
-        clearWorkspaceState();
-        setAuthReady(true);
-        return;
-      }
-
-      // Wait until loginWithGoogle finishes verifying admin/allowlist authorization
-      if (!accessVerifiedRef.current) {
-        setAuthReady(true);
-        return;
-      }
-
-      if (!firebaseUser.emailVerified) {
+      if (!firebaseUser.emailVerified || !firebaseUser.email) {
         lockSession('Tu cuenta de Google debe tener el correo verificado para acceder.');
         setAuthReady(true);
         return;
       }
 
-      setUser(firebaseUser);
-      setSessionUnlocked(true);
-      setAuthReady(true);
+      const emailLower = normalizeEmail(firebaseUser.email);
+      if (emailLower === ADMIN_EMAIL) {
+        setIsAdmin(true);
+        setUser(firebaseUser);
+        setSessionUnlocked(true);
+        setAuthError(null);
+        setAuthReady(true);
+        return;
+      }
+
+      void (async () => {
+        const emailDocId = emailToDocId(emailLower);
+        let authorized = false;
+        try {
+          const authSnap = await getDoc(doc(db, 'authorizedEmails', emailDocId));
+          if (authSnap.exists()) {
+            const data = authSnap.data() as Partial<AuthorizedEmail>;
+            if (data.active === true && data.email === emailLower) {
+              authorized = true;
+            }
+          }
+        } catch {
+          authorized = false;
+        }
+
+        if (checkId !== authCheckSeqRef.current) return;
+
+        if (!authorized) {
+          lockSession(
+            'Este correo no está autorizado para acceder a Balanza ULEP. Solicita autorización al administrador.'
+          );
+          setAuthReady(true);
+          return;
+        }
+
+        setIsAdmin(false);
+        setUser(firebaseUser);
+        setSessionUnlocked(true);
+        setAuthError(null);
+        setAuthReady(true);
+      })();
     });
+
     return unsubscribe;
   }, [clearWorkspaceState, lockSession]);
-
-  // Close session on page exit, reload, bfcache restore, background timeout, or inactivity
-  useEffect(() => {
-    if (!sessionUnlocked || !user) return;
-
-    const INACTIVITY_LIMIT_MS = 5 * 60 * 1000;
-    const HIDDEN_TAB_LIMIT_MS = 60 * 1000;
-
-    let inactivityTimer = window.setTimeout(() => {
-      lockSession('Tu sesión se cerró automáticamente por inactividad. Inicia sesión nuevamente.');
-    }, INACTIVITY_LIMIT_MS);
-
-    let hiddenTimer: number | null = null;
-
-    const resetInactivityTimer = () => {
-      window.clearTimeout(inactivityTimer);
-      inactivityTimer = window.setTimeout(() => {
-        lockSession('Tu sesión se cerró automáticamente por inactividad. Inicia sesión nuevamente.');
-      }, INACTIVITY_LIMIT_MS);
-    };
-
-    const handleVisibilityChange = () => {
-      if (authLoadingRef.current) return;
-      if (document.visibilityState === 'hidden') {
-        if (hiddenTimer !== null) window.clearTimeout(hiddenTimer);
-        hiddenTimer = window.setTimeout(() => {
-          lockSession(
-            'Tu sesión se cerró al dejar la aplicación en segundo plano. Inicia sesión nuevamente.'
-          );
-        }, HIDDEN_TAB_LIMIT_MS);
-      } else {
-        if (hiddenTimer !== null) {
-          window.clearTimeout(hiddenTimer);
-          hiddenTimer = null;
-        }
-        resetInactivityTimer();
-      }
-    };
-
-    const handlePageExit = () => {
-      lockSession();
-    };
-
-    const handlePageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        lockSession();
-      }
-    };
-
-    const activityEvents: Array<keyof WindowEventMap> = [
-      'pointerdown',
-      'keydown',
-      'scroll',
-      'touchstart',
-    ];
-    for (const evt of activityEvents) {
-      window.addEventListener(evt, resetInactivityTimer, { passive: true });
-    }
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('pagehide', handlePageExit);
-    window.addEventListener('beforeunload', handlePageExit);
-    window.addEventListener('pageshow', handlePageShow);
-
-    return () => {
-      window.clearTimeout(inactivityTimer);
-      if (hiddenTimer !== null) window.clearTimeout(hiddenTimer);
-      for (const evt of activityEvents) {
-        window.removeEventListener(evt, resetInactivityTimer);
-      }
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('pagehide', handlePageExit);
-      window.removeEventListener('beforeunload', handlePageExit);
-      window.removeEventListener('pageshow', handlePageShow);
-    };
-  }, [sessionUnlocked, user, lockSession]);
 
   const migrateLegacyAdminWorkspace = useCallback(async (uid: string): Promise<WorkspaceProfile> => {
     const profileRef = doc(db, 'workspaces', SHARED_WORKSPACE_ID);
@@ -548,8 +496,18 @@ export function useAccountingWorkspace() {
     return baseProfile;
   }, []);
 
-  const loadWorkspaceData = useCallback(
-    async (uid: string, userIsAdmin: boolean) => {
+  // Real-time Firestore synchronization across all connected users
+  useEffect(() => {
+    if (!isFirebaseConfigured || !authReady || !sessionUnlocked || !user || !user.emailVerified) {
+      return;
+    }
+
+    const uid = user.uid;
+    const userEmail = user.email ? normalizeEmail(user.email) : '';
+    let cancelled = false;
+    const unsubscribes: Unsubscribe[] = [];
+
+    const startRealtimeSync = async () => {
       setDataLoading(true);
       setActionError(null);
 
@@ -562,20 +520,33 @@ export function useAccountingWorkspace() {
           handleFirestoreError(error, OperationType.GET, WORKSPACE_ROOT);
         }
 
-        let currentProfile: WorkspaceProfile;
+        if (cancelled) return;
+
         if (!profileSnap.exists()) {
-          if (!userIsAdmin) {
+          if (!isAdmin) {
             setActionError(
               'El administrador aún no ha inicializado el espacio contable compartido de Fundación ULEP.'
             );
             setDataLoading(false);
             return;
           }
-          currentProfile = await migrateLegacyAdminWorkspace(uid);
+          const createdProfile = await migrateLegacyAdminWorkspace(uid);
+          if (cancelled) return;
+          setProfile(createdProfile);
         } else {
-          currentProfile = profileSnap.data() as WorkspaceProfile;
+          setProfile(profileSnap.data() as WorkspaceProfile);
         }
-        setProfile(currentProfile);
+
+        const handleRealtimeError = (error: unknown, path: string) => {
+          if (cancelled || !auth.currentUser) return;
+          const msg = error instanceof Error ? error.message : 'Error de sincronización en tiempo real.';
+          setActionError(msg);
+          try {
+            handleFirestoreError(error, OperationType.LIST, path);
+          } catch {
+            // Logged structured context via handleFirestoreError without crashing active view
+          }
+        };
 
         const accountsPath = `${WORKSPACE_ROOT}/accounts`;
         const contactsPath = `${WORKSPACE_ROOT}/contacts`;
@@ -584,103 +555,178 @@ export function useAccountingWorkspace() {
         const budgetsPath = `${WORKSPACE_ROOT}/budgets`;
         const obligationsPath = `${WORKSPACE_ROOT}/obligations`;
 
-        const [accSnap, conSnap, txSnap, invSnap, budSnap, oblSnap, authEmailSnap] =
-          await Promise.all([
-            getDocs(
-              query(
-                collection(db, accountsPath),
-                where('workspaceId', '==', SHARED_WORKSPACE_ID),
-                limit(150)
-              )
-            ).catch((error) => handleFirestoreError(error, OperationType.LIST, accountsPath)),
-            getDocs(
-              query(
-                collection(db, contactsPath),
-                where('workspaceId', '==', SHARED_WORKSPACE_ID),
-                limit(150)
-              )
-            ).catch((error) => handleFirestoreError(error, OperationType.LIST, contactsPath)),
-            getDocs(
-              query(
-                collection(db, transactionsPath),
-                where('workspaceId', '==', SHARED_WORKSPACE_ID),
-                limit(300)
-              )
-            ).catch((error) => handleFirestoreError(error, OperationType.LIST, transactionsPath)),
-            getDocs(
-              query(
-                collection(db, invoicesPath),
-                where('workspaceId', '==', SHARED_WORKSPACE_ID),
-                limit(150)
-              )
-            ).catch((error) => handleFirestoreError(error, OperationType.LIST, invoicesPath)),
-            getDocs(
-              query(
-                collection(db, budgetsPath),
-                where('workspaceId', '==', SHARED_WORKSPACE_ID),
-                limit(150)
-              )
-            ).catch((error) => handleFirestoreError(error, OperationType.LIST, budgetsPath)),
-            getDocs(
-              query(
-                collection(db, obligationsPath),
-                where('workspaceId', '==', SHARED_WORKSPACE_ID),
-                limit(150)
-              )
-            ).catch((error) => handleFirestoreError(error, OperationType.LIST, obligationsPath)),
-            userIsAdmin
-              ? getDocs(query(collection(db, 'authorizedEmails'), limit(200))).catch((error) =>
-                  handleFirestoreError(error, OperationType.LIST, 'authorizedEmails')
-                )
-              : Promise.resolve(null),
-          ]);
+        // 1. Live workspace profile
+        unsubscribes.push(
+          onSnapshot(
+            profileRef,
+            (snap) => {
+              if (snap.exists()) {
+                setProfile(snap.data() as WorkspaceProfile);
+              }
+            },
+            (error) => handleRealtimeError(error, WORKSPACE_ROOT)
+          )
+        );
 
-        const accList = accSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Account, 'id'>) }))
-          .sort((a, b) => a.code.localeCompare(b.code));
-        const conList = conSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Contact, 'id'>) }))
-          .sort((a, b) => a.name.localeCompare(b.name));
-        const txList = txSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Transaction, 'id'>) }))
-          .sort((a, b) => b.date.localeCompare(a.date));
-        const invList = invSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Invoice, 'id'>) }))
-          .sort((a, b) => b.issueDate.localeCompare(a.issueDate));
-        const budList = budSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Budget, 'id'>) }))
-          .sort((a, b) => a.category.localeCompare(b.category));
-        const oblList = oblSnap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<TaxObligation, 'id'>) }))
-          .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+        // 2. Live accounts
+        unsubscribes.push(
+          onSnapshot(
+            query(
+              collection(db, accountsPath),
+              where('workspaceId', '==', SHARED_WORKSPACE_ID),
+              limit(150)
+            ),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<Account, 'id'>) }))
+                .sort((a, b) => a.code.localeCompare(b.code));
+              setAccounts(list);
+            },
+            (error) => handleRealtimeError(error, accountsPath)
+          )
+        );
 
-        const emailList: AuthorizedEmail[] = authEmailSnap
-          ? authEmailSnap.docs
-              .map((d) => ({ id: d.id, ...(d.data() as Omit<AuthorizedEmail, 'id'>) }))
-              .sort((a, b) => a.email.localeCompare(b.email))
-          : [];
+        // 3. Live contacts
+        unsubscribes.push(
+          onSnapshot(
+            query(
+              collection(db, contactsPath),
+              where('workspaceId', '==', SHARED_WORKSPACE_ID),
+              limit(150)
+            ),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<Contact, 'id'>) }))
+                .sort((a, b) => a.name.localeCompare(b.name));
+              setContacts(list);
+            },
+            (error) => handleRealtimeError(error, contactsPath)
+          )
+        );
 
-        setAccounts(accList);
-        setContacts(conList);
-        setTransactions(txList);
-        setInvoices(invList);
-        setBudgets(budList);
-        setObligations(oblList);
-        setAuthorizedEmails(emailList);
+        // 4. Live transactions (Ledger, Dashboard, Cuadro Contable, Budgets, Reports)
+        unsubscribes.push(
+          onSnapshot(
+            query(
+              collection(db, transactionsPath),
+              where('workspaceId', '==', SHARED_WORKSPACE_ID),
+              limit(300)
+            ),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<Transaction, 'id'>) }))
+                .sort((a, b) => b.date.localeCompare(a.date));
+              setTransactions(list);
+              setDataLoading(false);
+            },
+            (error) => handleRealtimeError(error, transactionsPath)
+          )
+        );
+
+        // 5. Live invoices
+        unsubscribes.push(
+          onSnapshot(
+            query(
+              collection(db, invoicesPath),
+              where('workspaceId', '==', SHARED_WORKSPACE_ID),
+              limit(150)
+            ),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<Invoice, 'id'>) }))
+                .sort((a, b) => b.issueDate.localeCompare(a.issueDate));
+              setInvoices(list);
+            },
+            (error) => handleRealtimeError(error, invoicesPath)
+          )
+        );
+
+        // 6. Live budgets
+        unsubscribes.push(
+          onSnapshot(
+            query(
+              collection(db, budgetsPath),
+              where('workspaceId', '==', SHARED_WORKSPACE_ID),
+              limit(150)
+            ),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<Budget, 'id'>) }))
+                .sort((a, b) => a.category.localeCompare(b.category));
+              setBudgets(list);
+            },
+            (error) => handleRealtimeError(error, budgetsPath)
+          )
+        );
+
+        // 7. Live obligations
+        unsubscribes.push(
+          onSnapshot(
+            query(
+              collection(db, obligationsPath),
+              where('workspaceId', '==', SHARED_WORKSPACE_ID),
+              limit(150)
+            ),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<TaxObligation, 'id'>) }))
+                .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+              setObligations(list);
+            },
+            (error) => handleRealtimeError(error, obligationsPath)
+          )
+        );
+
+        // 8. Admin live authorized emails OR non-admin live revocation watch
+        if (isAdmin) {
+          unsubscribes.push(
+            onSnapshot(
+              query(collection(db, 'authorizedEmails'), limit(200)),
+              (snap) => {
+                const list = snap.docs
+                  .map((d) => ({ id: d.id, ...(d.data() as Omit<AuthorizedEmail, 'id'>) }))
+                  .sort((a, b) => a.email.localeCompare(b.email));
+                setAuthorizedEmails(list);
+              },
+              (error) => handleRealtimeError(error, 'authorizedEmails')
+            )
+          );
+        } else if (userEmail) {
+          const selfAuthRef = doc(db, 'authorizedEmails', emailToDocId(userEmail));
+          unsubscribes.push(
+            onSnapshot(
+              selfAuthRef,
+              (snap) => {
+                const data = snap.exists() ? (snap.data() as Partial<AuthorizedEmail>) : null;
+                if (!data || data.active !== true || data.email !== userEmail) {
+                  lockSession('Tu acceso fue suspendido o retirado por el administrador.');
+                }
+              },
+              () => {
+                lockSession('Tu acceso fue suspendido o retirado por el administrador.');
+              }
+            )
+          );
+        }
       } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Error al cargar los datos contables.';
-        setActionError(msg);
-      } finally {
-        setDataLoading(false);
+        if (!cancelled) {
+          const msg =
+            error instanceof Error ? error.message : 'Error al sincronizar los datos contables.';
+          setActionError(msg);
+          setDataLoading(false);
+        }
       }
-    },
-    [migrateLegacyAdminWorkspace]
-  );
+    };
 
-  useEffect(() => {
-    if (!authReady || !sessionUnlocked || !user || !user.emailVerified) return;
-    void loadWorkspaceData(user.uid, isAdmin);
-  }, [authReady, sessionUnlocked, user, isAdmin, loadWorkspaceData]);
+    void startRealtimeSync();
+
+    return () => {
+      cancelled = true;
+      for (const unsub of unsubscribes) {
+        unsub();
+      }
+    };
+  }, [authReady, sessionUnlocked, user?.uid, user?.email, user?.emailVerified, isAdmin, migrateLegacyAdminWorkspace, lockSession]);
 
   const loginWithGoogle = useCallback(async () => {
     if (!isFirebaseConfigured) {
@@ -690,13 +736,10 @@ export function useAccountingWorkspace() {
       );
       return;
     }
-    authLoadingRef.current = true;
     setAuthLoading(true);
     setAuthError(null);
-    accessVerifiedRef.current = false;
     try {
-      await setPersistence(auth, inMemoryPersistence);
-      explicitLoginRef.current = true;
+      await setPersistence(auth, browserLocalPersistence);
       const credential = await signInWithPopup(auth, googleProvider);
       if (!credential.user || !credential.user.emailVerified || !credential.user.email) {
         lockSession('Tu cuenta de Google debe tener el correo verificado para acceder.');
@@ -729,15 +772,10 @@ export function useAccountingWorkspace() {
         }
       }
 
-      accessVerifiedRef.current = true;
       setIsAdmin(userIsAdmin);
       setUser(credential.user);
       setSessionUnlocked(true);
     } catch (error) {
-      explicitLoginRef.current = false;
-      accessVerifiedRef.current = false;
-      setSessionUnlocked(false);
-      setIsAdmin(false);
       const code = (error as { code?: string })?.code ?? '';
       if (code === 'auth/popup-closed-by-user') {
         setAuthError('Se cerró la ventana de inicio de sesión antes de completar el acceso.');
@@ -749,24 +787,22 @@ export function useAccountingWorkspace() {
         setAuthError('No se pudo iniciar sesión con Google. Inténtalo nuevamente.');
       }
     } finally {
-      authLoadingRef.current = false;
       setAuthLoading(false);
     }
   }, [lockSession]);
 
   const logout = useCallback(async () => {
-    authLoadingRef.current = true;
     setAuthLoading(true);
-    explicitLoginRef.current = false;
-    accessVerifiedRef.current = false;
+    authCheckSeqRef.current += 1;
     setSessionUnlocked(false);
     setIsAdmin(false);
     setUser(null);
     clearWorkspaceState();
     try {
-      await signOut(auth);
+      if (isFirebaseConfigured) {
+        await signOut(auth);
+      }
     } finally {
-      authLoadingRef.current = false;
       setAuthLoading(false);
     }
   }, [clearWorkspaceState]);
@@ -808,17 +844,14 @@ export function useAccountingWorkspace() {
           updatedAt: serverTimestamp(),
         });
         setAuthorizedEmails((prev) =>
-          [
-            ...prev,
-            {
-              id,
-              email,
-              label,
-              active: true,
-              addedBy: user.uid,
-              addedByEmail: adminEmail,
-            },
-          ].sort((a, b) => a.email.localeCompare(b.email))
+          upsertById(prev, {
+            id,
+            email,
+            label,
+            active: true,
+            addedBy: user.uid,
+            addedByEmail: adminEmail,
+          }).sort((a, b) => a.email.localeCompare(b.email))
         );
         showToast(`Correo ${email} autorizado.`);
       } catch (error) {
@@ -954,18 +987,15 @@ export function useAccountingWorkspace() {
           updatedAt: serverTimestamp(),
         });
         setAccounts((prev) =>
-          [
-            ...prev,
-            {
-              id,
-              ownerId: uid,
-              code,
-              name,
-              type: input.type,
-              openingBalance,
-              active: Boolean(input.active),
-            },
-          ].sort((a, b) => a.code.localeCompare(b.code))
+          upsertById(prev, {
+            id,
+            ownerId: uid,
+            code,
+            name,
+            type: input.type,
+            openingBalance,
+            active: Boolean(input.active),
+          }).sort((a, b) => a.code.localeCompare(b.code))
         );
         showToast(`Cuenta ${code} registrada.`);
       } catch (error) {
@@ -1089,10 +1119,16 @@ export function useAccountingWorkspace() {
           updatedAt: serverTimestamp(),
         });
         setContacts((prev) =>
-          [
-            ...prev,
-            { id, ownerId: uid, name, type: input.type, taxId, email, phone, paymentTermsDays },
-          ].sort((a, b) => a.name.localeCompare(b.name))
+          upsertById(prev, {
+            id,
+            ownerId: uid,
+            name,
+            type: input.type,
+            taxId,
+            email,
+            phone,
+            paymentTermsDays,
+          }).sort((a, b) => a.name.localeCompare(b.name))
         );
         showToast(`${input.type === 'cliente' ? 'Cliente' : 'Proveedor'} guardado.`);
       } catch (error) {
@@ -1225,25 +1261,22 @@ export function useAccountingWorkspace() {
           updatedAt: serverTimestamp(),
         });
         setTransactions((prev) =>
-          [
-            {
-              id,
-              ownerId: uid,
-              date: input.date,
-              type: input.type,
-              description,
-              category,
-              accountId: account.id,
-              accountName,
-              contactId,
-              contactName,
-              amount,
-              taxAmount,
-              reference,
-              status: input.status,
-            },
-            ...prev,
-          ].sort((a, b) => b.date.localeCompare(a.date))
+          upsertById(prev, {
+            id,
+            ownerId: uid,
+            date: input.date,
+            type: input.type,
+            description,
+            category,
+            accountId: account.id,
+            accountName,
+            contactId,
+            contactName,
+            amount,
+            taxAmount,
+            reference,
+            status: input.status,
+          }).sort((a, b) => b.date.localeCompare(a.date))
         );
         showToast('Asiento contable registrado.');
       } catch (error) {
@@ -1465,7 +1498,7 @@ export function useAccountingWorkspace() {
           updatedAt: serverTimestamp(),
         });
         setInvoices((prev) =>
-          [{ id, ownerId: uid, ...payload }, ...prev].sort((a, b) =>
+          upsertById(prev, { id, ownerId: uid, ...payload }).sort((a, b) =>
             b.issueDate.localeCompare(a.issueDate)
           )
         );
@@ -1566,7 +1599,7 @@ export function useAccountingWorkspace() {
             prev.map((inv) => (inv.id === invoice.id ? { ...inv, status: 'pagada' } : inv))
           );
           setTransactions((prev) =>
-            [{ id: txId, ...txDoc }, ...prev].sort((a, b) => b.date.localeCompare(a.date))
+            upsertById(prev, { id: txId, ...txDoc }).sort((a, b) => b.date.localeCompare(a.date))
           );
           showToast(`Factura ${invoice.invoiceNumber} cobrada y registrada en Libro Diario.`);
         } else {
@@ -1635,10 +1668,14 @@ export function useAccountingWorkspace() {
           updatedAt: serverTimestamp(),
         });
         setBudgets((prev) =>
-          [
-            ...prev,
-            { id, ownerId: uid, category, monthlyLimit, notes, active: Boolean(input.active) },
-          ].sort((a, b) => a.category.localeCompare(b.category))
+          upsertById(prev, {
+            id,
+            ownerId: uid,
+            category,
+            monthlyLimit,
+            notes,
+            active: Boolean(input.active),
+          }).sort((a, b) => a.category.localeCompare(b.category))
         );
         showToast(`Presupuesto para ${category} creado.`);
       } catch (error) {
@@ -1736,19 +1773,16 @@ export function useAccountingWorkspace() {
           updatedAt: serverTimestamp(),
         });
         setObligations((prev) =>
-          [
-            ...prev,
-            {
-              id,
-              ownerId: uid,
-              title,
-              dueDate: input.dueDate,
-              category: input.category,
-              priority: input.priority,
-              status: input.status,
-              notes,
-            },
-          ].sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+          upsertById(prev, {
+            id,
+            ownerId: uid,
+            title,
+            dueDate: input.dueDate,
+            category: input.category,
+            priority: input.priority,
+            status: input.status,
+            notes,
+          }).sort((a, b) => a.dueDate.localeCompare(b.dueDate))
         );
         showToast('Obligación fiscal programada.');
       } catch (error) {
@@ -1882,8 +1916,7 @@ export function useAccountingWorkspace() {
     toastMessage,
     loginWithGoogle,
     logout,
-    refreshData: () =>
-      isAuthenticated && user ? loadWorkspaceData(user.uid, isAdmin) : Promise.resolve(),
+    refreshData: () => Promise.resolve(),
     addAuthorizedEmail,
     toggleAuthorizedEmail,
     removeAuthorizedEmail,

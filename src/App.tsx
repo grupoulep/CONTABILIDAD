@@ -53,11 +53,24 @@ function AccountingPlatform() {
     ]
   );
 
+  if (!workspace.authReady) {
+    return (
+      <div className="min-h-screen bg-white flex items-center justify-center p-4">
+        <div className="text-center space-y-2">
+          <p className="font-display text-lg font-semibold text-slate-900">
+            {DEFAULT_ENTITY.brandName}
+          </p>
+          <p className="text-xs text-slate-500">Cargando sesión...</p>
+        </div>
+      </div>
+    );
+  }
+
   if (!workspace.isAuthenticated || !workspace.user) {
     return (
       <LoginView
         onLogin={workspace.loginWithGoogle}
-        loading={workspace.authLoading || !workspace.authReady}
+        loading={workspace.authLoading}
         error={workspace.authError}
       />
     );
