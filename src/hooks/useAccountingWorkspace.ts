@@ -24,8 +24,10 @@ import {
 import {
   auth,
   db,
+  firebaseInitError,
   googleProvider,
   handleFirestoreError,
+  isFirebaseConfigured,
   OperationType,
 } from '../lib/firebase';
 import {
@@ -143,9 +145,11 @@ export function useAccountingWorkspace() {
   const [user, setUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [sessionUnlocked, setSessionUnlocked] = useState(false);
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(!isFirebaseConfigured);
   const [authLoading, setAuthLoading] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(
+    isFirebaseConfigured ? null : firebaseInitError
+  );
 
   const explicitLoginRef = useRef(false);
   const accessVerifiedRef = useRef(false);
@@ -195,7 +199,7 @@ export function useAccountingWorkspace() {
       if (reason) {
         setAuthError(reason);
       }
-      if (auth.currentUser) {
+      if (isFirebaseConfigured && auth.currentUser) {
         void signOut(auth);
       }
     },
@@ -204,6 +208,11 @@ export function useAccountingWorkspace() {
 
   // Never allow a restored, unverified, or unauthorized session to open the platform
   useEffect(() => {
+    if (!isFirebaseConfigured) {
+      setAuthReady(true);
+      return;
+    }
+
     if (auth.currentUser && !explicitLoginRef.current) {
       void signOut(auth);
     }
@@ -674,6 +683,13 @@ export function useAccountingWorkspace() {
   }, [authReady, sessionUnlocked, user, isAdmin, loadWorkspaceData]);
 
   const loginWithGoogle = useCallback(async () => {
+    if (!isFirebaseConfigured) {
+      setAuthError(
+        firebaseInitError ||
+          'Falta configurar Firebase en el entorno de despliegue para iniciar sesión.'
+      );
+      return;
+    }
     authLoadingRef.current = true;
     setAuthLoading(true);
     setAuthError(null);

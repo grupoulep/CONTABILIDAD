@@ -1,11 +1,12 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   browserPopupRedirectResolver,
   GoogleAuthProvider,
   initializeAuth,
   inMemoryPersistence,
+  type Auth,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -18,21 +19,65 @@ interface FirebaseAppletConfig {
   measurementId?: string;
 }
 
+function parseJsonEnvConfig(): Partial<FirebaseAppletConfig> | null {
+  const raw = import.meta.env.VITE_FIREBASE_CONFIG;
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirebaseAppletConfig>;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 const configModules = import.meta.glob<{ default: FirebaseAppletConfig }>(
   '../../firebase-applet-config.json',
   { eager: true }
 );
 const fileConfig = Object.values(configModules)[0]?.default;
+const jsonEnvConfig = parseJsonEnvConfig();
 
-const firebaseConfig: FirebaseAppletConfig = fileConfig ?? {
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-  firestoreDatabaseId: import.meta.env.VITE_FIREBASE_DATABASE_ID || '(default)',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || '',
+const firebaseConfig: FirebaseAppletConfig = {
+  projectId:
+    fileConfig?.projectId ||
+    jsonEnvConfig?.projectId ||
+    import.meta.env.VITE_FIREBASE_PROJECT_ID ||
+    '',
+  appId:
+    fileConfig?.appId ||
+    jsonEnvConfig?.appId ||
+    import.meta.env.VITE_FIREBASE_APP_ID ||
+    '',
+  apiKey:
+    fileConfig?.apiKey ||
+    jsonEnvConfig?.apiKey ||
+    import.meta.env.VITE_FIREBASE_API_KEY ||
+    '',
+  authDomain:
+    fileConfig?.authDomain ||
+    jsonEnvConfig?.authDomain ||
+    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ||
+    '',
+  firestoreDatabaseId:
+    fileConfig?.firestoreDatabaseId ||
+    jsonEnvConfig?.firestoreDatabaseId ||
+    import.meta.env.VITE_FIREBASE_DATABASE_ID ||
+    '(default)',
+  storageBucket:
+    fileConfig?.storageBucket ||
+    jsonEnvConfig?.storageBucket ||
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ||
+    '',
+  messagingSenderId:
+    fileConfig?.messagingSenderId ||
+    jsonEnvConfig?.messagingSenderId ||
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+    '',
+  measurementId:
+    fileConfig?.measurementId ||
+    jsonEnvConfig?.measurementId ||
+    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID ||
+    '',
 };
 
 function purgeLegacyAuthStorage(): void {
@@ -64,13 +109,38 @@ function purgeLegacyAuthStorage(): void {
 
 purgeLegacyAuthStorage();
 
-const app = initializeApp(firebaseConfig);
+const hasRequiredFirebaseFields = Boolean(
+  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId
+);
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = initializeAuth(app, {
-  persistence: inMemoryPersistence,
-  popupRedirectResolver: browserPopupRedirectResolver,
-});
+let appInstance: FirebaseApp | null = null;
+let dbInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
+let initError: string | null = null;
+
+if (hasRequiredFirebaseFields) {
+  try {
+    appInstance = initializeApp(firebaseConfig);
+    dbInstance = getFirestore(appInstance, firebaseConfig.firestoreDatabaseId);
+    authInstance = initializeAuth(appInstance, {
+      persistence: inMemoryPersistence,
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch (error) {
+    initError =
+      error instanceof Error
+        ? error.message
+        : 'No se pudo inicializar la conexión con Firebase.';
+  }
+} else {
+  initError =
+    'Falta configurar Firebase en GitHub (agrega el secreto VITE_FIREBASE_CONFIG o las variables VITE_FIREBASE_* en Settings → Secrets and variables → Actions y vuelve a desplegar).';
+}
+
+export const isFirebaseConfigured = Boolean(appInstance && dbInstance && authInstance);
+export const firebaseInitError = initError;
+export const db = dbInstance as Firestore;
+export const auth = authInstance as Auth;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -108,13 +178,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: authInstance?.currentUser?.uid,
+      email: authInstance?.currentUser?.email,
+      emailVerified: authInstance?.currentUser?.emailVerified,
+      isAnonymous: authInstance?.currentUser?.isAnonymous,
+      tenantId: authInstance?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        authInstance?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -127,8 +197,9 @@ export function handleFirestoreError(
 }
 
 async function testConnection(): Promise<void> {
+  if (!dbInstance) return;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(dbInstance, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
