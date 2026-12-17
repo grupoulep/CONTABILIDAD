@@ -1,6 +1,9 @@
+import { useState } from 'react';
 import {
   BookOpen,
   CalendarClock,
+  ChevronLeft,
+  ChevronRight,
   FileText,
   FolderTree,
   LayoutDashboard,
@@ -95,6 +98,8 @@ export function Sidebar({
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
+  const [collapsed, setCollapsed] = useState(false);
+
   const initials = (user.displayName || user.email || 'U')
     .split(' ')
     .map((part) => part[0])
@@ -103,9 +108,15 @@ export function Sidebar({
     .toUpperCase();
 
   const renderSidebarContent = (isMobileDrawer: boolean) => {
+    const isCollapsed = !isMobileDrawer && collapsed;
+
     return (
-      <div className="flex flex-col h-full w-64 glass-bar border-r border-slate-200/70">
-        {isMobileDrawer && (
+      <div
+        className={`flex flex-col h-full glass-bar border-r border-slate-200/70 transition-[width] duration-200 ease-out overflow-hidden ${
+          isCollapsed ? 'w-[72px]' : 'w-64'
+        }`}
+      >
+        {isMobileDrawer ? (
           <div className="h-14 flex items-center justify-end px-4 border-b border-slate-200/60 shrink-0">
             <button
               type="button"
@@ -116,19 +127,47 @@ export function Sidebar({
               <X className="w-5 h-5" />
             </button>
           </div>
+        ) : (
+          <div
+            className={`h-14 flex items-center border-b border-slate-200/60 shrink-0 ${
+              isCollapsed ? 'justify-center px-2' : 'justify-end px-3'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setCollapsed((prev) => !prev)}
+              aria-label={isCollapsed ? 'Expandir panel lateral' : 'Contraer panel lateral'}
+              title={isCollapsed ? 'Expandir panel' : 'Contraer panel'}
+              className="p-2 text-slate-500 hover:text-[#1D4ED8] hover:bg-slate-100/80 rounded-xl transition-colors cursor-pointer"
+            >
+              {isCollapsed ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronLeft className="w-4 h-4" />
+              )}
+            </button>
+          </div>
         )}
 
         {/* Grouped Navigation */}
         <nav
-          className="flex-1 px-3 py-5 space-y-5 overflow-y-auto"
+          className={`flex-1 py-4 overflow-y-auto overflow-x-hidden ${
+            isCollapsed ? 'px-2 space-y-3' : 'px-3 space-y-5'
+          }`}
           aria-label="Navegación contable"
         >
-          {NAV_GROUPS.map((group) => (
+          {NAV_GROUPS.map((group, groupIndex) => (
             <div key={group.label}>
-              <p className="px-3 mb-2 text-[11px] font-medium text-slate-400">
-                {group.label}
-              </p>
-              <div className="space-y-0.5">
+              {isCollapsed ? (
+                groupIndex > 0 && (
+                  <div className="border-t border-slate-200/70 my-2 mx-2" aria-hidden="true" />
+                )
+              ) : (
+                <p className="px-3 mb-2 text-[11px] font-medium text-slate-400 whitespace-nowrap">
+                  {group.label}
+                </p>
+              )}
+              <div className="space-y-1">
                 {group.items
                   .filter((item) => !item.adminOnly || isAdmin)
                   .map((item) => {
@@ -136,51 +175,77 @@ export function Sidebar({
                     const isActive = activeSection === item.id;
                     const countVal = item.countKey ? counts[item.countKey] : undefined;
 
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectSection(item.id);
-                        onCloseMobile();
-                      }}
-                      aria-current={isActive ? 'page' : undefined}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
-                        isActive
-                          ? 'bg-[#1D4ED8] text-white shadow-sm shadow-blue-700/20'
-                          : 'text-slate-600 hover:bg-slate-100/80 hover:text-[#1D4ED8]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-3 min-w-0">
-                        <Icon className="w-4 h-4 shrink-0" />
-                        <span className="truncate">{item.label}</span>
-                      </span>
-                      {countVal !== undefined && countVal > 0 && (
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectSection(item.id);
+                          if (isMobileDrawer) {
+                            onCloseMobile();
+                          } else {
+                            setCollapsed(true);
+                          }
+                        }}
+                        title={isCollapsed ? item.label : undefined}
+                        aria-label={item.label}
+                        aria-current={isActive ? 'page' : undefined}
+                        className={`w-full flex items-center rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
+                          isCollapsed
+                            ? 'justify-center h-10 px-0'
+                            : 'justify-between px-3 py-2'
+                        } ${
+                          isActive
+                            ? 'bg-[#1D4ED8] text-white shadow-sm shadow-blue-700/20'
+                            : 'text-slate-600 hover:bg-slate-100/80 hover:text-[#1D4ED8]'
+                        }`}
+                      >
                         <span
-                          className={`font-mono text-[11px] tabular-nums ml-2 shrink-0 ${
-                            isActive ? 'text-blue-100' : 'text-slate-400'
+                          className={`flex items-center min-w-0 ${
+                            isCollapsed ? 'justify-center' : 'gap-3'
                           }`}
                         >
-                          {countVal}
+                          <Icon className="w-4 h-4 shrink-0" />
+                          {!isCollapsed && <span className="truncate">{item.label}</span>}
                         </span>
-                      )}
-                    </button>
-                  );
-                })}
+                        {!isCollapsed && countVal !== undefined && countVal > 0 && (
+                          <span
+                            className={`font-mono text-[11px] tabular-nums ml-2 shrink-0 ${
+                              isActive ? 'text-blue-100' : 'text-slate-400'
+                            }`}
+                          >
+                            {countVal}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
               </div>
             </div>
           ))}
         </nav>
 
         {/* User Footer */}
-        <div className="p-3.5 border-t border-slate-200/60 shrink-0">
+        <div
+          className={`border-t border-slate-200/60 shrink-0 ${
+            isCollapsed ? 'p-2.5' : 'p-3.5'
+          }`}
+        >
           <button
             type="button"
             onClick={() => {
               onSelectSection('configuracion');
-              onCloseMobile();
+              if (isMobileDrawer) {
+                onCloseMobile();
+              } else {
+                setCollapsed(true);
+              }
             }}
-            className="w-full flex items-center gap-3 p-1.5 rounded-xl hover:bg-slate-100/80 transition-colors text-left cursor-pointer"
+            title={isCollapsed ? `${user.displayName || 'Usuario'} (${user.email ?? ''})` : undefined}
+            aria-label="Abrir configuración de cuenta"
+            className={`w-full flex items-center rounded-xl hover:bg-slate-100/80 transition-colors cursor-pointer ${
+              isCollapsed ? 'justify-center p-1.5' : 'gap-3 p-1.5 text-left'
+            }`}
           >
             {user.photoURL ? (
               <img
@@ -194,12 +259,14 @@ export function Sidebar({
                 {initials}
               </div>
             )}
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-slate-900 truncate">
-                {user.displayName || 'Usuario'}
-              </p>
-              <p className="text-[11px] text-slate-500 truncate">{user.email}</p>
-            </div>
+            {!isCollapsed && (
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900 truncate">
+                  {user.displayName || 'Usuario'}
+                </p>
+                <p className="text-[11px] text-slate-500 truncate">{user.email}</p>
+              </div>
+            )}
           </button>
         </div>
       </div>

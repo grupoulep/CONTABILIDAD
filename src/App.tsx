@@ -157,6 +157,7 @@ function AccountingPlatform() {
               invoices={workspace.invoices}
               budgets={workspace.budgets}
               obligations={workspace.obligations}
+              isAdmin={workspace.isAdmin}
               loading={workspace.dataLoading}
               busyAction={workspace.busyAction}
               onNavigate={setActiveSection}

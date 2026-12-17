@@ -14,6 +14,7 @@ import {
   FilePlus2,
   Plus,
 } from 'lucide-react';
+import { PlatformGuideCard } from './PlatformGuideCard';
 import {
   DEFAULT_ENTITY,
   formatCurrency,
@@ -40,6 +41,7 @@ interface DashboardSectionProps {
   invoices: Invoice[];
   budgets: Budget[];
   obligations: TaxObligation[];
+  isAdmin: boolean;
   loading: boolean;
   busyAction: string | null;
   onNavigate: (section: SectionId) => void;
@@ -60,6 +62,7 @@ export function DashboardSection({
   invoices,
   budgets,
   obligations,
+  isAdmin,
   loading,
   busyAction,
   onNavigate,
@@ -748,6 +751,9 @@ export function DashboardSection({
             </div>
           ))}
       </section>
+
+      {/* Rectangular Platform Guide Section */}
+      <PlatformGuideCard isAdmin={isAdmin} onNavigate={onNavigate} />
     </div>
   );
 }
